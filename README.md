@@ -1,6 +1,7 @@
 # vol-rs
 
 A port of the Volatility 3 memory forensics framework from Python to Rust. It reads the same memory images, runs the same plugins with the same options, and prints the same output, byte for byte, a good deal faster.
+Added a GUI, props to the original creator of this port and GPT 6 Pro for making the GUI 
 
 ## License
 
