@@ -1563,11 +1563,18 @@
           }
         },
         "LoadTime": {
-          "offset": 256,
+          "offset": 136,
           "type": {
             "kind": "union",
             "name": "_LARGE_INTEGER"
           } 
+        },
+        "ObsoleteLoadCount": {
+          "offset": 56,
+          "type": {
+            "kind": "base",
+            "name": "unsigned short"
+          }
         },
         "DllBase": {
           "offset": 24,
@@ -1610,6 +1617,51 @@
       },
       "kind": "struct",
       "size": 160 
+    },
+    "_LDR_DATA_TABLE_ENTRY_WIN7": {
+      "fields": {
+        "InLoadOrderLinks": {
+          "offset": 0,
+          "type": { "kind": "struct", "name": "_LIST_ENTRY" }
+        },
+        "InMemoryOrderLinks": {
+          "offset": 8,
+          "type": { "kind": "struct", "name": "_LIST_ENTRY" }
+        },
+        "InInitializationOrderLinks": {
+          "offset": 16,
+          "type": { "kind": "struct", "name": "_LIST_ENTRY" }
+        },
+        "DllBase": {
+          "offset": 24,
+          "type": {
+            "kind": "pointer",
+            "subtype": { "kind": "base", "name": "void" }
+          }
+        },
+        "SizeOfImage": {
+          "offset": 32,
+          "type": { "kind": "base", "name": "unsigned long" }
+        },
+        "FullDllName": {
+          "offset": 36,
+          "type": { "kind": "struct", "name": "_UNICODE_STRING" }
+        },
+        "BaseDllName": {
+          "offset": 44,
+          "type": { "kind": "struct", "name": "_UNICODE_STRING" }
+        },
+        "LoadCount": {
+          "offset": 56,
+          "type": { "kind": "base", "name": "unsigned short" }
+        },
+        "LoadTime": {
+          "offset": 112,
+          "type": { "kind": "union", "name": "_LARGE_INTEGER" }
+        }
+      },
+      "kind": "struct",
+      "size": 120
     },
     "_PEB32": {
       "fields": {

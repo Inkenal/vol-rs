@@ -28,8 +28,30 @@ pub fn directory() -> Option<PathBuf> {
         return Some(path);
     }
     let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
+        .or_else(|| {
+            #[cfg(target_os = "windows")]
+            {
+                std::env::var_os("LOCALAPPDATA")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("USERPROFILE")
+                            .filter(|value| !value.is_empty())
+                            .map(|home| PathBuf::from(home).join("AppData").join("Local"))
+                    })
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                None
+            }
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache"))
+        })?;
     Some(base.join("volatility3"))
 }
 

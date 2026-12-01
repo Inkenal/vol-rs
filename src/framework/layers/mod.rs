@@ -91,13 +91,9 @@ pub trait DataLayer: Send + Sync {
         if maximum == 0 {
             return 0;
         }
-        // ceil(log2(maximum)): one less bit when the maximum is itself a power
-        // of two, since that value needs no bit above the one it sets.
-        let bits = if maximum.is_power_of_two() {
-            maximum.trailing_zeros()
-        } else {
-            u64::BITS - maximum.leading_zeros()
-        };
+        // `maximum_address` is inclusive. Its highest set bit must survive
+        // masking even when the address is itself a power of two.
+        let bits = u64::BITS - maximum.leading_zeros();
         if bits >= u64::BITS {
             u64::MAX
         } else {
@@ -384,37 +380,46 @@ pub fn coalesce_sections(
     minimum: u64,
     maximum: u64,
 ) -> Vec<(u64, u64)> {
-    let mut sorted: Vec<(u64, u64)> = sections.to_vec();
+    if minimum > maximum {
+        return Vec::new();
+    }
+    // Exclusive endpoints need one more bit than an address: a range may
+    // include u64::MAX without wrapping its end back to zero.
+    let limit = maximum as u128 + 1;
+    let mut sorted: Vec<(u128, u128)> = sections
+        .iter()
+        .filter_map(|&(start, length)| {
+            let end = (start as u128 + length as u128).min(limit);
+            let start = (start as u128).max(minimum as u128);
+            (start < end).then_some((start, end))
+        })
+        .collect();
     sorted.sort_unstable();
 
-    let mut result: Vec<(u64, u64)> = Vec::new();
-    let mut position: u64 = 0;
-    for (start, length) in sorted {
-        if !result.is_empty() && start <= position {
-            let (initial_start, _) = result.pop().unwrap();
-            let end = start.saturating_add(length).max(position);
-            result.push((initial_start, end - initial_start));
-        } else {
-            result.push((start, length));
+    let mut merged: Vec<(u128, u128)> = Vec::new();
+    for (start, end) in sorted {
+        if let Some((_, previous_end)) = merged.last_mut() {
+            if start <= *previous_end {
+                *previous_end = (*previous_end).max(end);
+                continue;
+            }
         }
-        position = start.saturating_add(length);
+        merged.push((start, end));
     }
 
-    // Trim anything falling outside the layer's valid addresses.
+    let mut result = Vec::new();
+    for (start, end) in merged {
+        let length = end - start;
+        // Only the entire 64-bit address space exceeds a u64 length. Keep
+        // that last byte as a second section instead of dropping it.
+        if length > u64::MAX as u128 {
+            result.push((start as u64, u64::MAX));
+            result.push((u64::MAX, 1));
+        } else {
+            result.push((start as u64, length as u64));
+        }
+    }
     result
-        .into_iter()
-        .filter_map(|(start, length)| {
-            let end = start.saturating_add(length);
-            if end <= minimum || start > maximum {
-                return None;
-            }
-            let new_start = start.max(minimum);
-            let new_end = end.min(maximum.saturating_add(1));
-            if new_end <= new_start {
-                None
-            } else {
-                Some((new_start, new_end - new_start))
-            }
-        })
-        .collect()
 }
+
+

@@ -519,8 +519,7 @@ mod tests {
 /// writing them reports that one, while a plugin that reports them as it opens
 /// them reports the name it asked for.
 pub fn write_extracted(name: &str, data: &[u8]) -> std::io::Result<String> {
-    let chosen = free_extracted_name(name);
-    let mut file = create_output_file(&chosen)?;
+    let (chosen, mut file) = open_extracted(name)?;
     std::io::Write::write_all(&mut file, data)?;
     Ok(chosen)
 }
@@ -536,9 +535,38 @@ pub fn write_extracted(name: &str, data: &[u8]) -> std::io::Result<String> {
 /// gathering the whole file in memory first, which is also what lets a file
 /// with holes in it stay sparse on disk.
 pub fn open_extracted(name: &str) -> std::io::Result<(String, std::fs::File)> {
-    let chosen = free_extracted_name(name);
-    let file = create_output_file(&chosen)?;
-    Ok((chosen, file))
+    let directory = output_directory().read().unwrap().clone().unwrap_or_default();
+    open_extracted_in(&directory, name)
+}
+
+fn open_extracted_in(
+    directory: &std::path::Path,
+    name: &str,
+) -> std::io::Result<(String, std::fs::File)> {
+    let name = sanitize_extracted_name(name);
+    for counter in 0..u64::MAX {
+        let chosen = extracted_candidate(&name, counter);
+        match create_output_file_in(directory, &chosen) {
+            Ok(file) => return Ok((chosen, file)),
+            // Reserving the name and opening it must be one operation. A
+            // simultaneous extraction, or an existing symlink, cannot cause
+            // an earlier output (or the evidence itself) to be overwritten.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    // Windows may return PermissionDenied for an existing
+                    // directory or read-only entry. Only retry when metadata
+                    // confirms that the chosen name really is occupied.
+                    || std::fs::symlink_metadata(directory.join(&chosen)).is_ok() =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "No unused extraction filename is available",
+    ))
 }
 
 /// Create one of the files a plugin produces, in the directory the caller
@@ -547,18 +575,26 @@ pub fn open_extracted(name: &str) -> std::io::Result<(String, std::fs::File)> {
 /// The name is sanitized to ensure only a specific allow list of characters is
 /// allowed through.
 ///
-/// Upstream writes through a temporary file and renames it into place, which
-/// leaves the file readable only by its owner. An extracted file can hold
-/// anything that was in memory, so the same is done here.
+/// Existing files and symlinks are never replaced. Callers that need an
+/// automatically numbered filename should use [`open_extracted`]. Extracted
+/// files are readable only by their owner on Unix.
 pub fn create_output_file(name: &str) -> std::io::Result<std::fs::File> {
-    let path = output_path(name);
+    let directory = output_directory().read().unwrap().clone().unwrap_or_default();
+    create_output_file_in(&directory, name)
+}
+
+fn create_output_file_in(
+    directory: &std::path::Path,
+    name: &str,
+) -> std::io::Result<std::fs::File> {
+    let path = directory.join(sanitize_extracted_name(name));
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -581,6 +617,7 @@ pub fn set_output_directory(path: std::path::PathBuf) {
 
 /// The full path a named output file takes.
 pub fn output_path(name: &str) -> std::path::PathBuf {
+    let name = sanitize_extracted_name(name);
     match output_directory().read().unwrap().clone() {
         Some(directory) => directory.join(name),
         None => std::path::PathBuf::from(name),
@@ -589,21 +626,55 @@ pub fn output_path(name: &str) -> std::path::PathBuf {
 
 /// The name an extracted file will actually take, given what is already there.
 pub fn free_extracted_name(name: &str) -> String {
-    if !output_path(name).exists() {
-        return name.to_string();
-    }
-    let (stem, extension) = match name.rsplit_once('.') {
-        Some((stem, extension)) => (stem, format!(".{extension}")),
-        None => (name, String::new()),
-    };
-    for counter in 1.. {
-        let candidate = format!("{stem}-{counter}{extension}");
-        if !output_path(&candidate).exists() {
+    let name = sanitize_extracted_name(name);
+    for counter in 0..u64::MAX {
+        let candidate = extracted_candidate(&name, counter);
+        // `exists` follows symlinks and would incorrectly offer a dangling
+        // symlink's name as unused. Creation still checks atomically below.
+        if std::fs::symlink_metadata(output_path(&candidate)).is_err() {
             return candidate;
         }
     }
     unreachable!()
 }
+
+fn extracted_candidate(name: &str, counter: u64) -> String {
+    if counter == 0 {
+        return name.to_string();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, extension)) => format!("{stem}-{counter}.{extension}"),
+        None => format!("{name}-{counter}"),
+    }
+}
+
+/// A single portable filename, even when its source came from untrusted
+/// process or module names. Sanitize both operating systems' separators on
+/// every host so a Linux image can be extracted safely on Windows as well.
+fn sanitize_extracted_name(name: &str) -> String {
+    const ALLOWED: &str =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._- ()[]{}!$%^#~,";
+    let mut name: String = name
+        .chars()
+        .map(|character| if ALLOWED.contains(character) { character } else { '_' })
+        .collect();
+    // Windows aliases trailing dots/spaces, including the special `.` and
+    // `..` directory entries. Normalize before checking for collisions.
+    name.truncate(name.trim_end_matches([' ', '.']).len());
+    if name.is_empty() {
+        name.push_str("extracted");
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|number| matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"));
+    if device {
+        name.insert(0, '_');
+    }
+    name
+}
+
+
 
 /// A run of bytes read out of a layer, rendered as the reference implementation
 /// renders one.

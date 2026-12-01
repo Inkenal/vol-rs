@@ -298,12 +298,18 @@ pub fn scan_layer_until<F>(
 where
     F: FnMut(u64) -> bool,
 {
-    // With nothing asked for, the whole layer is the section, which is what
-    // upstream takes as its default.
-    let whole = [(
-        layer.minimum_address(),
-        layer.maximum_address().saturating_sub(layer.minimum_address()),
-    )];
+    // Maximum addresses are inclusive: a one-byte layer and a match ending
+    // at the last byte must be scanned too. The full u64 space needs two
+    // sections because its length cannot itself fit in a u64.
+    let minimum = layer.minimum_address();
+    let maximum = layer.maximum_address();
+    let whole = if minimum > maximum {
+        Vec::new()
+    } else if minimum == 0 && maximum == u64::MAX {
+        vec![(0, u64::MAX), (u64::MAX, 1)]
+    } else {
+        vec![(minimum, maximum - minimum + 1)]
+    };
     let sections = coalesce_sections(
         sections.unwrap_or(&whole),
         layer.minimum_address(),
@@ -312,6 +318,11 @@ where
 
     let chunk_size = scanner.chunk_size();
     let overlap = scanner.overlap();
+    if chunk_size == 0 {
+        return Err(crate::error::VolatilityError::Other(
+            "Scanner chunk size must be greater than zero".to_string(),
+        ));
+    }
 
     // Indicates which blocks in the layer are to be read for the scanning.
     // This is a list of blocks (potentially in lower layers) that make up this
@@ -346,21 +357,24 @@ where
             } else {
                 None
             };
-            let end = block.offset.saturating_add(block.size);
-            let mut offset = block.offset;
+            let end = (block.offset as u128 + block.size as u128).min(u64::MAX as u128 + 1);
+            let mut offset = block.offset as u128;
             while offset < end {
-                let want = ((chunk_size + overlap) as u64).min(end - offset) as usize;
+                let want = (chunk_size.saturating_add(overlap) as u128).min(end - offset) as usize;
                 chunks.push(Chunk {
-                    offset,
+                    offset: offset as u64,
                     want,
                     // Carried forward by the same distance the run was shifted.
                     source: source
                         .as_ref()
-                        .map(|(lower, at)| (lower.clone(), at + (offset - block.offset))),
+                        .and_then(|(lower, at)| {
+                            at.checked_add((offset - block.offset as u128) as u64)
+                                .map(|at| (lower.clone(), at))
+                        }),
                 });
                 // Advance by the fresh portion only, so the overlap is
                 // re-read as the start of the next chunk.
-                offset += chunk_size as u64;
+                offset += chunk_size as u128;
             }
         }
     }
@@ -380,7 +394,7 @@ where
                 // which reads the same bytes, so reporting it here would
                 // report it twice. This is the rule each of upstream's own
                 // scanners applies to what it finds.
-                let fresh_end = chunk.offset + chunk_size as u64;
+                let fresh_end = chunk.offset as u128 + chunk_size as u128;
                 let keep_overlap = scanner.reports_overlap();
                 let mut hits = Vec::new();
 
@@ -403,7 +417,7 @@ where
                         hits = scanner
                             .scan(data, chunk.offset)
                             .into_iter()
-                            .filter(|hit| keep_overlap || *hit < fresh_end)
+                            .filter(|hit| keep_overlap || (*hit as u128) < fresh_end)
                             .collect();
                     },
                 );

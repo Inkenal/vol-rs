@@ -23,6 +23,8 @@ use crate::framework::renderers::{Column, TreeGrid, Value};
 /// `MD5|name|inode|mode_as_string|UID|GID|size|atime|mtime|ctime|crtime`.
 pub struct Timeliner;
 
+type TimelineEntry = ((String, String), [Option<Value>; 4]);
+
 /// The plugins that contribute to a timeline.
 ///
 /// The order is part of the output. The timeline is built up plugin by plugin
@@ -147,7 +149,7 @@ impl Plugin for Timeliner {
         // entries were first seen in. A kind of timestamp a plugin never
         // reported is kept apart from one it reported as absent: the body file
         // distinguishes the two.
-        let mut timeline: Vec<((String, String), [Option<Value>; 4])> = Vec::new();
+        let mut timeline: Vec<TimelineEntry> = Vec::new();
         // The entries are kept in the order they were first seen, and found
         // again by name: a plugin may report several timestamps for the same
         // thing, and a run can gather hundreds of thousands of them.
@@ -155,10 +157,6 @@ impl Plugin for Timeliner {
             std::collections::HashMap::new();
         let mut rows: Vec<Vec<Value>> = Vec::new();
         let mut body = String::new();
-        // The reference implementation writes every row of a pass with the
-        // timestamps of the last entry that pass collected, so the value has to
-        // survive from one plugin to the next.
-        let mut last: [Option<Value>; 4] = [None, None, None, None];
         // The plugins that could actually be satisfied, for the record of what
         // this run was configured with.
         let mut ran: Vec<(String, std::sync::Arc<dyn Plugin>)> = Vec::new();
@@ -169,9 +167,9 @@ impl Plugin for Timeliner {
             };
             let class = class_name(name);
             if !wanted.is_empty()
-                && !wanted.iter().any(|filter| {
-                    format!("volatility3.plugins.{name}").contains(filter.as_str())
-                })
+                && !wanted
+                    .iter()
+                    .any(|filter| format!("volatility3.plugins.{name}").contains(filter.as_str()))
             {
                 continue;
             }
@@ -232,7 +230,6 @@ impl Plugin for Timeliner {
                     }
                 };
                 timeline[index].1[slot(kind)] = Some(when);
-                last = timeline[index].1.clone();
             }
 
             // A plugin that stopped early leaves the timeline as it is. Only a
@@ -241,39 +238,7 @@ impl Plugin for Timeliner {
                 continue;
             }
 
-            for ((plugin_name, description), times) in &timeline {
-                rows.push(vec![
-                    Value::string(plugin_name.clone()),
-                    Value::string(description.clone()),
-                    reported(&last[0]),
-                    reported(&last[1]),
-                    reported(&last[2]),
-                    reported(&last[3]),
-                ]);
-
-                if bodyfile {
-                    // Writing the body file takes the entry's own timestamps,
-                    // which then become the ones the next row is written with.
-                    last = times.clone();
-                    // A kind of timestamp the plugin never mentioned counts as
-                    // something to write, which is how the reference
-                    // implementation's check for an empty entry behaves.
-                    if last
-                        .iter()
-                        .any(|when| when.as_ref().map(|value| !value.is_absent()).unwrap_or(true))
-                    {
-                        // MD5|name|inode|mode|UID|GID|size|atime|mtime|ctime|crtime
-                        body.push_str(&format!(
-                            "|{plugin_name} - {}|0|0|0|0|0|{}|{}|{}|{}\n",
-                            description.replace('|', "_"),
-                            seconds(&last[2]),
-                            seconds(&last[1]),
-                            seconds(&last[3]),
-                            seconds(&last[0]),
-                        ));
-                    }
-                }
-            }
+            append_timeline_rows(&timeline, &mut rows, &mut body, bodyfile);
         }
 
         if bodyfile {
@@ -288,10 +253,9 @@ impl Plugin for Timeliner {
         // reproduced from the file.
         if config.get_bool("record-config").unwrap_or(false) {
             let named: Vec<(String, std::sync::Arc<dyn Plugin>)> = ran.clone();
-            let document =
-                crate::framework::plugins::generic::configwriter::record_configuration(
-                    &context, config, &named,
-                );
+            let document = crate::framework::plugins::generic::configwriter::record_configuration(
+                &context, config, &named,
+            );
             if let Err(error) =
                 crate::framework::plugins::write_extracted("config.json", document.as_bytes())
             {
@@ -308,6 +272,46 @@ impl Plugin for Timeliner {
             grid.push(0, row)?;
         }
         Ok(grid)
+    }
+}
+
+/// Each description owns its timestamps. Neither another record nor enabling
+/// body-file output may change the dates displayed in that record's row.
+fn append_timeline_rows(
+    timeline: &[TimelineEntry],
+    rows: &mut Vec<Vec<Value>>,
+    body: &mut String,
+    bodyfile: bool,
+) {
+    for ((plugin_name, description), times) in timeline {
+        rows.push(vec![
+            Value::string(plugin_name.clone()),
+            Value::string(description.clone()),
+            reported(&times[0]),
+            reported(&times[1]),
+            reported(&times[2]),
+            reported(&times[3]),
+        ]);
+
+        // Preserve the existing body-file inclusion rule: an unreported kind
+        // is distinct from a timestamp explicitly reported as absent.
+        if bodyfile
+            && times.iter().any(|when| {
+                when.as_ref()
+                    .map(|value| !value.is_absent())
+                    .unwrap_or(true)
+            })
+        {
+            // MD5|name|inode|mode|UID|GID|size|atime|mtime|ctime|crtime
+            body.push_str(&format!(
+                "|{plugin_name} - {}|0|0|0|0|0|{}|{}|{}|{}\n",
+                description.replace('|', "_"),
+                seconds(&times[2]),
+                seconds(&times[1]),
+                seconds(&times[3]),
+                seconds(&times[0]),
+            ));
+        }
     }
 }
 
@@ -347,7 +351,9 @@ fn runs_on(plugin: OperatingSystem, image: OperatingSystem) -> bool {
     plugin == OperatingSystem::Any || image == OperatingSystem::Any || plugin == image
 }
 
-/// A timestamp as whole seconds, or zero where there is none.
+/// A timestamp as whole seconds, or the body format's zero/unknown value.
+/// A timezone-free wall time has no defensible Unix epoch; preserve it in the
+/// table, but do not silently interpret it as UTC or the analyst's local zone.
 fn seconds(when: &Option<Value>) -> String {
     match when {
         Some(Value::DateTime(when)) => when.timestamp().to_string(),
@@ -355,15 +361,18 @@ fn seconds(when: &Option<Value>) -> String {
     }
 }
 
-/// The four timestamps of a row, with absent ones sorted to the end.
-fn sort_key(row: &[Value]) -> Vec<i64> {
+/// Sort known instants and timezone-free wall times in separate groups. Within
+/// each group dates retain their calendar order; absent values come last. The
+/// groups cannot be interleaved chronologically without assuming a timezone.
+fn sort_key(row: &[Value]) -> Vec<(u8, chrono::NaiveDateTime)> {
     row[2..6]
         .iter()
         .map(|value| match value {
-            Value::DateTime(when) => when.timestamp_micros(),
-            // The reference implementation sorts a missing timestamp as the
-            // first of December in the last year it can represent.
-            _ => i64::MAX,
+            Value::DateTime(when) => (0, when.naive_utc()),
+            Value::NaiveDateTime(when) => (1, *when),
+            _ => (2, chrono::NaiveDateTime::MAX),
         })
         .collect()
 }
+
+

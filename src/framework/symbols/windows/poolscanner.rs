@@ -311,6 +311,14 @@ fn pool_scan(
         let Some(address) = hit.checked_sub(tag_offset) else {
             continue;
         };
+        // Pool allocations (including freed allocations) start on an 8-byte
+        // boundary on x86 and a 16-byte boundary on x64. A tag in ordinary
+        // code or data can satisfy the size/type checks by accident, but it
+        // cannot describe a pool header at an unaligned address. Check the
+        // header, not the tag itself, since PoolTag sits inside the header.
+        if !address.is_multiple_of(alignment) {
+            continue;
+        }
         let header = context.object_from_template(header_type.clone(), layer_name, address);
 
         if !matches_constraint(&header, constraint, alignment, vista) {
@@ -821,3 +829,5 @@ pub fn physical_beneath(context: &Arc<Context>, layer_name: &str) -> String {
         })
         .unwrap_or_else(|| layer_name.to_string())
 }
+
+

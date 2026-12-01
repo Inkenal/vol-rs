@@ -48,10 +48,8 @@ pub const ISF_EXTENSIONS: &[&str] = &[".json", ".json.xz", ".json.gz", ".json.bz
 pub fn default_symbol_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
-    if let Ok(configured) = std::env::var(SYMBOL_PATH_VARIABLE) {
-        for entry in configured.split(':').filter(|entry| !entry.is_empty()) {
-            paths.push(PathBuf::from(entry));
-        }
+    if let Some(configured) = std::env::var_os(SYMBOL_PATH_VARIABLE) {
+        paths.extend(configured_symbol_paths(&configured));
     }
     if let Some(data) = data_directory() {
         paths.push(data.join("symbols"));
@@ -70,12 +68,34 @@ pub fn default_symbol_paths() -> Vec<PathBuf> {
 /// The environment variable that overrides where symbols are looked for.
 pub const SYMBOL_PATH_VARIABLE: &str = "VOLRS_SYMBOL_PATH";
 
+fn configured_symbol_paths(configured: &std::ffi::OsStr) -> Vec<PathBuf> {
+    // Match PATH conventions: semicolons (and optional quoting) on Windows,
+    // colons on Unix. Splitting on ':' corrupts a Windows drive prefix.
+    std::env::split_paths(configured)
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect()
+}
+
 /// This tool's own data directory, which is where symbol packs are kept.
 pub fn data_directory() -> Option<PathBuf> {
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
+    if let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(data).join("vol-rs"));
     }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/vol-rs"))
+    #[cfg(target_os = "windows")]
+    if let Some(base) = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join("AppData").join("Local"))
+        })
+    {
+        return Some(base.join("vol-rs"));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/share/vol-rs"))
 }
 
 /// Decompress according to the file's extension.
