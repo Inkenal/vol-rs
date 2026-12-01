@@ -46,7 +46,10 @@ impl OutputFormat {
     /// Whether the format is meant to be read by another program, in which case
     /// the banner is kept out of the output stream.
     pub fn structured(&self) -> bool {
-        !matches!(self, OutputFormat::Quick | OutputFormat::None | OutputFormat::Pretty)
+        !matches!(
+            self,
+            OutputFormat::Quick | OutputFormat::None | OutputFormat::Pretty
+        )
     }
 }
 
@@ -182,13 +185,21 @@ pub fn parse_with(argv: &[String], is_plugin: impl Fn(&str) -> bool) -> Result<A
                 // Several directories are given at once, separated the way the
                 // reference implementation separates them.
                 let value = take_value(argv, &mut index, argument)?;
-                args.symbol_paths
-                    .extend(value.split(';').filter(|part| !part.is_empty()).map(PathBuf::from));
+                args.symbol_paths.extend(
+                    value
+                        .split(';')
+                        .filter(|part| !part.is_empty())
+                        .map(PathBuf::from),
+                );
             }
             "-p" | "--plugin-dirs" => {
                 let value = take_value(argv, &mut index, argument)?;
-                args.plugin_dirs
-                    .extend(value.split(';').filter(|part| !part.is_empty()).map(PathBuf::from));
+                args.plugin_dirs.extend(
+                    value
+                        .split(';')
+                        .filter(|part| !part.is_empty())
+                        .map(PathBuf::from),
+                );
             }
             "-r" | "--renderer" => {
                 let value = take_value(argv, &mut index, argument)?;
@@ -301,7 +312,7 @@ pub fn parse_with(argv: &[String], is_plugin: impl Fn(&str) -> bool) -> Result<A
             other => {
                 return Err(VolatilityError::Other(format!(
                     "unrecognized arguments: {other}"
-                )))
+                )));
             }
         }
     }
@@ -341,7 +352,8 @@ pub fn parse_with(argv: &[String], is_plugin: impl Fn(&str) -> bool) -> Result<A
                 }
                 args.plugin_tokens.push((name.to_string(), tokens));
             } else {
-                args.plugin_args.push((name.to_string(), "true".to_string()));
+                args.plugin_args
+                    .push((name.to_string(), "true".to_string()));
                 args.plugin_tokens
                     .push((name.to_string(), vec![argument.clone()]));
                 index += 1;
@@ -358,7 +370,7 @@ pub fn parse_with(argv: &[String], is_plugin: impl Fn(&str) -> bool) -> Result<A
                 other => {
                     return Err(VolatilityError::Other(format!(
                         "Unknown option '{other}'. Plugin options use a double dash, as in --pid."
-                    )))
+                    )));
                 }
             }
             index += 1;
@@ -404,6 +416,14 @@ pub fn build_plugin_config(
     plugin: &dyn Plugin,
     raw: &[(String, String)],
 ) -> Result<Vec<(String, ConfigValue)>> {
+    complete_plugin_config(plugin, parse_plugin_options(plugin, raw)?)
+}
+
+/// Parse explicitly supplied options before merging files and extensions.
+pub(crate) fn parse_plugin_options(
+    plugin: &dyn Plugin,
+    raw: &[(String, String)],
+) -> Result<Vec<(String, ConfigValue)>> {
     let requirements = plugin.requirements();
     let mut resolved: Vec<(String, ConfigValue)> = Vec::new();
     let mut unrecognised: Vec<String> = Vec::new();
@@ -432,7 +452,10 @@ pub fn build_plugin_config(
         let parsed = parse_value(&requirement.kind, value, name)?;
         // Repeating an option extends a list. Anything else takes the last
         // value given, as a command line conventionally does.
-        match resolved.iter_mut().find(|(existing, _)| *existing == normalised) {
+        match resolved
+            .iter_mut()
+            .find(|(existing, _)| *existing == normalised)
+        {
             Some((_, ConfigValue::List(existing))) => {
                 if let ConfigValue::List(more) = parsed {
                     existing.extend(more);
@@ -449,10 +472,24 @@ pub fn build_plugin_config(
         return Err(VolatilityError::Unrecognised(unrecognised));
     }
 
+    Ok(resolved)
+}
+
+/// Validate the final configuration, applying defaults only to absent values.
+pub(crate) fn complete_plugin_config(
+    plugin: &dyn Plugin,
+    mut resolved: Vec<(String, ConfigValue)>,
+) -> Result<Vec<(String, ConfigValue)>> {
+    let requirements = plugin.requirements();
+
     // Apply defaults, and report anything mandatory that is still missing.
     let mut missing = Vec::new();
     for requirement in &requirements {
-        if resolved.iter().any(|(name, _)| *name == requirement.name) {
+        if let Some((_, value)) = resolved
+            .iter_mut()
+            .find(|(name, _)| *name == requirement.name)
+        {
+            *value = configured_value(&requirement.kind, value, &requirement.name)?;
             continue;
         }
         if let Some(default) = &requirement.default {
@@ -476,21 +513,23 @@ pub fn build_plugin_config(
 
 fn parse_value(kind: &RequirementKind, value: &str, name: &str) -> Result<ConfigValue> {
     Ok(match kind {
-        RequirementKind::Int => {
-            let parsed = parse_integer(value).ok_or_else(|| {
-                VolatilityError::Other(format!("Option '--{name}' needs an integer, got '{value}'"))
-            })?;
-            ConfigValue::Int(parsed)
-        }
-        RequirementKind::Bool => ConfigValue::Bool(matches!(
-            value.to_ascii_lowercase().as_str(),
-            "true" | "yes" | "1"
-        )),
-        RequirementKind::Bytes => ConfigValue::Bytes(
-            hex::decode(value).map_err(|_| {
+        RequirementKind::Int => parse_integer(value).ok_or_else(|| {
+            VolatilityError::Other(format!("Option '--{name}' needs an integer, got '{value}'"))
+        })?,
+        RequirementKind::Bool => ConfigValue::Bool(match value.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => true,
+            "false" | "no" | "0" => false,
+            _ => {
+                return Err(VolatilityError::Other(format!(
+                    "Option '--{name}' needs true or false, got '{value}'"
+                )));
+            }
+        }),
+        RequirementKind::Bytes => {
+            ConfigValue::Bytes(hex::decode(value).map_err(|_| {
                 VolatilityError::Other(format!("Option '--{name}' needs hex bytes"))
-            })?,
-        ),
+            })?)
+        }
         RequirementKind::List(inner) => ConfigValue::List(
             value
                 .split(',')
@@ -511,13 +550,58 @@ fn parse_value(kind: &RequirementKind, value: &str, name: &str) -> Result<Config
     })
 }
 
-/// Parse an integer, accepting decimal and `0x`-prefixed hexadecimal.
-fn parse_integer(value: &str) -> Option<i64> {
+/// Validate values loaded from JSON with the same rules as CLI options.
+fn configured_value(
+    kind: &RequirementKind,
+    value: &ConfigValue,
+    name: &str,
+) -> Result<ConfigValue> {
+    if let ConfigValue::Str(text) = value {
+        return parse_value(kind, text, name);
+    }
+    match (kind, value) {
+        (RequirementKind::Int, ConfigValue::Int(_) | ConfigValue::UInt(_))
+        | (RequirementKind::Bool, ConfigValue::Bool(_))
+        | (RequirementKind::Bytes, ConfigValue::Bytes(_)) => Ok(value.clone()),
+        (RequirementKind::List(inner), ConfigValue::List(values)) => values
+            .iter()
+            .map(|value| configured_value(inner, value, name))
+            .collect::<Result<Vec<_>>>()
+            .map(ConfigValue::List),
+        _ => Err(VolatilityError::Other(format!(
+            "Configured option '--{name}' has the wrong value type"
+        ))),
+    }
+}
+
+/// Parse signed values and the full 64-bit address range without losing bits.
+fn parse_integer(value: &str) -> Option<ConfigValue> {
     let trimmed = value.trim();
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
-        i64::from_str_radix(hex, 16).ok()
+    let negative = trimmed.starts_with('-');
+    let digits = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
+    if digits.starts_with(['-', '+']) {
+        return None;
+    }
+    let magnitude = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        if hex.starts_with(['-', '+']) {
+            return None;
+        }
+        u64::from_str_radix(hex, 16).ok()?
     } else {
-        trimmed.parse().ok()
+        digits.parse::<u64>().ok()?
+    };
+    if negative {
+        i64::try_from(-(magnitude as i128))
+            .ok()
+            .map(ConfigValue::Int)
+    } else {
+        Some(match i64::try_from(magnitude) {
+            Ok(value) => ConfigValue::Int(value),
+            Err(_) => ConfigValue::UInt(magnitude),
+        })
     }
 }
 
@@ -565,8 +649,8 @@ mod tests {
 
     #[test]
     fn integers_accept_hexadecimal() {
-        assert_eq!(parse_integer("4096"), Some(4096));
-        assert_eq!(parse_integer("0x1000"), Some(4096));
+        assert_eq!(parse_integer("4096"), Some(ConfigValue::Int(4096)));
+        assert_eq!(parse_integer("0x1000"), Some(ConfigValue::Int(4096)));
         assert_eq!(parse_integer("nonsense"), None);
     }
 

@@ -82,36 +82,17 @@ impl Plugin for DllList {
         context: Arc<Context>,
         config: &Configuration,
     ) -> Option<crate::framework::plugins::Timeline> {
-        use crate::framework::plugins::{TimeKind, Timeline};
-        #[allow(unused_imports)]
-        use crate::framework::plugins::timeline_helpers::{is_time, number, text};
-
-        let mut timeline = Timeline::new();
-        for row in self.run(context, config).ok()?.rows() {
-            let values = &row.values;
-            // A module with no recorded load time has nothing to place.
-            if !is_time(&values[6]) {
-                continue;
-            }
-            let description = format!(
-                "DLL Load: Process {} {} Loaded {} ({}) Size {} Offset {}",
-                number(&values[0]),
-                text(&values[1]),
-                text(&values[4]),
-                text(&values[5]),
-                number(&values[3]),
-                number(&values[2])
-            );
-            timeline.push(description, TimeKind::Created, values[6].clone());
-        }
-        Some(timeline)
+        Some(module_timeline(&self.run(context, config).ok()?))
     }
 
     fn run(&self, context: Arc<Context>, config: &Configuration) -> Result<TreeGrid> {
         let kernel = kernel_module(&context, config)?;
         let physical = physical_layer(config);
         let dump = config.get_bool("dump").unwrap_or(false);
-        let wanted_base = config.get_int("base").filter(|base| *base != 0).map(|base| base as u64);
+        let wanted_base = config
+            .get_int("base")
+            .filter(|base| *base != 0)
+            .map(|base| base as u64);
         // Check if a name regex was passed and apply it to only show matches.
         // If Base or Full Dll Name are invalid, move on, and if the regex does
         // not match either of them, move on.
@@ -135,16 +116,14 @@ impl Plugin for DllList {
         let mut grid = TreeGrid::new(self.columns());
 
         // LoadTime only applies to versions higher or equal to Window 7
-        // (6.1 and higher), and 32-bit versions shouldn't have the Quadpart
-        // according to MSDN. Which release this is comes from the shared user
+        // (6.1 and higher). Which release this is comes from the shared user
         // data rather than from whether the symbols happen to describe the
         // member.
-        let records_load_time = match crate::framework::plugins::windows::info::windows_version(
-            &context, &kernel,
-        ) {
-            Some((major, minor)) => major > 6 || (major == 6 && minor >= 1),
-            None => false,
-        };
+        let records_load_time =
+            match crate::framework::plugins::windows::info::windows_version(&context, &kernel) {
+                Some((major, minor)) => major > 6 || (major == 6 && minor >= 1),
+                None => false,
+            };
 
         // Upstream pulls the processes while the grid is being rendered, so a
         // failure in choosing them is reported under the header rather than
@@ -166,7 +145,8 @@ impl Plugin for DllList {
             let Ok(layer) = process.address_space(&physical) else {
                 continue;
             };
-            let entries = load_order_modules(&context, &kernel, &process, &layer, "InLoadOrderModuleList");
+            let entries =
+                load_order_modules(&context, &kernel, &process, &layer, "InLoadOrderModuleList");
 
             for entry in entries {
                 // The short name is read first, and keeps its value even
@@ -208,14 +188,10 @@ impl Plugin for DllList {
                         .member("DllBase")
                         .and_then(|base| base.pointer_value());
                     match base {
-                        Ok(base) => dump_ldr_entry(
-                            &context,
-                            &layer,
-                            &entry,
-                            base,
-                            &format!("pid.{pid}."),
-                        )
-                        .unwrap_or_else(|| "Error outputting file".to_string()),
+                        Ok(base) => {
+                            dump_ldr_entry(&context, &layer, &entry, base, &format!("pid.{pid}."))
+                                .unwrap_or_else(|| "Error outputting file".to_string())
+                        }
                         Err(_) => "Error outputting file".to_string(),
                     }
                 } else {
@@ -244,38 +220,78 @@ impl Plugin for DllList {
                             Some(full) => Value::string(full.clone()),
                             None => Value::unreadable(),
                         },
-                        // A load count the kernel does not track is reported as
-                        // unavailable rather than as zero.
-                        entry
-                            .member("LoadCount")
-                            .or_else(|_| entry.member("ObsoleteLoadCount"))
-                            .and_then(|value| value.as_u64())
-                            // The field is unsigned in the symbols but counted
-                            // as signed, so a fully loaded module reads as -1
-                            // rather than as sixty-five thousand.
-                            .map(|value| Value::int(value as u16 as i16 as i64))
-                            .unwrap_or_else(|_| Value::not_available()),
-                        // LoadTime only applies from Windows 7 onwards.
-                        if records_load_time {
-                            entry
-                                .member("LoadTime")
-                                .and_then(|load_time| {
-                                    load_time
-                                        .member("QuadPart")
-                                        .or_else(|_| Ok(load_time.clone()))
-                                })
-                                .and_then(|value| value.as_u64())
-                                .map(wintime_value)
-                                .unwrap_or_else(|_| Value::unreadable())
-                        } else {
-                            Value::not_applicable()
-                        },
+                        module_load_count(&entry),
+                        module_load_time(&entry, records_load_time),
                         Value::string(file_output),
                     ],
                 )?;
             }
         }
         Ok(grid)
+    }
+}
+
+/// The 16-bit loader count keeps its signed sentinel (-1) when it is pinned.
+fn module_load_count(entry: &Object) -> Value {
+    entry
+        .member("LoadCount")
+        .or_else(|_| entry.member("ObsoleteLoadCount"))
+        .and_then(|value| value.as_u64())
+        .map(|value| Value::int(value as u16 as i16 as i64))
+        .unwrap_or_else(|_| Value::not_available())
+}
+
+/// Read the timestamp using the entry's architecture and release-specific type.
+fn module_load_time(entry: &Object, records_load_time: bool) -> Value {
+    if !records_load_time {
+        return Value::not_applicable();
+    }
+    entry
+        .member("LoadTime")
+        .and_then(|load_time| {
+            load_time
+                .member("QuadPart")
+                .or_else(|_| Ok(load_time.clone()))
+        })
+        .and_then(|value| value.as_u64())
+        .map(wintime_value)
+        .unwrap_or_else(|_| Value::unreadable())
+}
+
+/// A module's load count is not a timestamp: LoadTime is column seven.
+fn module_timeline(grid: &TreeGrid) -> crate::framework::plugins::Timeline {
+    use crate::framework::plugins::timeline_helpers::{is_time, number, text};
+    use crate::framework::plugins::{TimeKind, Timeline};
+
+    let mut timeline = Timeline::new();
+    timeline.failed = grid.failure().is_some() || grid.aborted();
+    for row in grid.rows() {
+        let values = &row.values;
+        if !is_time(&values[7]) {
+            continue;
+        }
+        let description = format!(
+            "DLL Load: Process {} {} Loaded {} ({}) Size {} Offset {}",
+            number(&values[0]),
+            text(&values[1]),
+            text(&values[4]),
+            text(&values[5]),
+            number(&values[3]),
+            number(&values[2])
+        );
+        timeline.push(description, TimeKind::Created, values[7].clone());
+    }
+    timeline
+}
+
+/// Windows 8 moved the 32-bit loader timestamp from 0x70 to 0x88.
+/// The common list links and name fields retain their offsets.
+fn wow64_module_type(version: Option<(u64, u64)>) -> &'static str {
+    match version {
+        Some((major, minor)) if major < 6 || (major == 6 && minor < 2) => {
+            "wow64!_LDR_DATA_TABLE_ENTRY_WIN7"
+        }
+        _ => "wow64!_LDR_DATA_TABLE_ENTRY",
     }
 }
 
@@ -299,7 +315,10 @@ pub fn load_order_modules(
     {
         lists.push((head, kernel.qualified("_LDR_DATA_TABLE_ENTRY")));
     }
-    if context.ensure_table(WOW64_TABLE, "windows", "wow64").is_ok() {
+    if context
+        .ensure_table(WOW64_TABLE, "windows", "wow64")
+        .is_ok()
+    {
         if let Ok(Some(peb)) = process.peb32(layer) {
             // In the 32-bit view the pointer is a plain word, so the list head
             // is built at the address it holds.
@@ -311,7 +330,9 @@ pub fn load_order_modules(
                 })
                 .and_then(|ldr| ldr.member(list_member));
             if let Ok(head) = head {
-                lists.push((head, format!("{WOW64_TABLE}!_LDR_DATA_TABLE_ENTRY")));
+                let version =
+                    crate::framework::plugins::windows::info::windows_version(context, kernel);
+                lists.push((head, wow64_module_type(version).to_string()));
             }
         }
     }
@@ -381,3 +402,5 @@ pub fn dump_ldr_entry(
     crate::framework::plugins::write_extracted(&name, &data).ok()?;
     rebuilt.ok().map(|_| name)
 }
+
+

@@ -11,10 +11,10 @@ use crate::error::{Result, VolatilityError};
 use crate::framework::automagic;
 use crate::framework::context::{ConfigValue, Configuration, Context};
 use crate::framework::plugins::{OperatingSystem, PluginRegistry};
+use crate::framework::renderers::Renderer;
 use crate::framework::renderers::csv::CsvRenderer;
 use crate::framework::renderers::json::JsonRenderer;
 use crate::framework::renderers::text::{PrettyTextRenderer, QuickTextRenderer};
-use crate::framework::renderers::Renderer;
 use crate::framework::symbols::intermed::SymbolFinder;
 
 use super::args::{self, OutputFormat};
@@ -62,7 +62,11 @@ pub fn run_cli(argv: &[String]) -> Result<i32> {
 
     // `vol <plugin> --help` describes that plugin's own options.
     if arguments.show_help {
-        if let Some(plugin) = arguments.plugin.as_deref().and_then(|name| registry.get(name)) {
+        if let Some(plugin) = arguments
+            .plugin
+            .as_deref()
+            .and_then(|name| registry.get(name))
+        {
             print!("{}", crate::cli::help::plugin_help(plugin.as_ref()));
             return Ok(0);
         }
@@ -130,7 +134,12 @@ pub fn run_cli(argv: &[String]) -> Result<i32> {
     // work of stacking and scanning an image. argparse refuses a missing
     // required option before anything else happens, the announcement included,
     // and names all of them in one complaint under the plugin's own usage.
-    let settings = match args::build_plugin_config(plugin.as_ref(), &arguments.plugin_args) {
+    let settings = match plugin_settings(
+        plugin.as_ref(),
+        &arguments.plugin_args,
+        &arguments.extend,
+        &config,
+    ) {
         Ok(settings) => settings,
         Err(VolatilityError::Unrecognised(names)) => {
             // Upstream's main parser is the one that complains, so the
@@ -175,21 +184,6 @@ pub fn run_cli(argv: &[String]) -> Result<i32> {
     // anything is opened.
     announce(&arguments);
 
-    // Settings given directly on the command line, as `path=value`.
-    for extension in &arguments.extend {
-        let Some((path, value)) = extension.split_once('=') else {
-            return Err(VolatilityError::Other(
-                "Invalid extension (extensions must be of the format \"conf.path.value='value'\")"
-                    .to_string(),
-            ));
-        };
-        if let Some(value) = json_to_config(&serde_json::from_str(value).map_err(|error| {
-            VolatilityError::Other(format!("Could not read the setting '{extension}': {error}"))
-        })?) {
-            config.set(setting_name(path), value);
-        }
-    }
-
     let mut finder = SymbolFinder::with_defaults();
     for path in &arguments.symbol_paths {
         finder.add_path(path.clone());
@@ -217,8 +211,8 @@ pub fn run_cli(argv: &[String]) -> Result<i32> {
     if !arguments.single_swap_locations.is_empty() {
         let mut names = Vec::new();
         for location in &arguments.single_swap_locations {
-            let path = location_to_path(location)
-                .unwrap_or_else(|_| std::path::PathBuf::from(location));
+            let path =
+                location_to_path(location).unwrap_or_else(|_| std::path::PathBuf::from(location));
             let name = context.layers.free_name("swap_layer");
             context.layers.add(Arc::new(
                 crate::framework::layers::physical::FileLayer::new(&name, &path)?,
@@ -232,12 +226,11 @@ pub fn run_cli(argv: &[String]) -> Result<i32> {
         if !image.exists() {
             // The reference implementation turns the name into a URL first, so
             // the path it names back is the absolute one.
-            let full = std::fs::canonicalize(image)
-                .unwrap_or_else(|_| {
-                    std::env::current_dir()
-                        .map(|cwd| cwd.join(image))
-                        .unwrap_or_else(|_| image.clone())
-                });
+            let full = std::fs::canonicalize(image).unwrap_or_else(|_| {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(image))
+                    .unwrap_or_else(|_| image.clone())
+            });
             eprint!("{}", crate::cli::help::framework_usage_block());
             eprintln!("vol: error: File does not exist: {}", full.display());
             return Ok(2);
@@ -272,8 +265,7 @@ pub fn run_cli(argv: &[String]) -> Result<i32> {
         let mut result = result;
         if let (Some(wanted), Some(built)) = (
             plugin.requirements().iter().find_map(|requirement| {
-                (requirement.kind
-                    == crate::framework::plugins::RequirementKind::TranslationLayer
+                (requirement.kind == crate::framework::plugins::RequirementKind::TranslationLayer
                     && requirement.architectures.is_none())
                 .then(|| requirement.name.clone())
             }),
@@ -291,14 +283,14 @@ pub fn run_cli(argv: &[String]) -> Result<i32> {
             "operating_system",
             ConfigValue::Str(result.operating_system.as_str().to_string()),
         );
-        config.set("physical_layer", ConfigValue::Str(result.physical_layer.clone()));
+        config.set(
+            "physical_layer",
+            ConfigValue::Str(result.physical_layer.clone()),
+        );
         if let Some(kernel_layer) = &result.kernel_layer {
             config.set("primary", ConfigValue::Str(kernel_layer.clone()));
         } else {
-            config.set(
-                "primary",
-                ConfigValue::Str(result.physical_layer.clone()),
-            );
+            config.set("primary", ConfigValue::Str(result.physical_layer.clone()));
         }
         if let Some(module) = &result.kernel_module {
             config.set("kernel", ConfigValue::Str(module.clone()));
@@ -372,17 +364,21 @@ pub fn run_cli(argv: &[String]) -> Result<i32> {
 
     // These two formats are the reference implementation's optional ones, which
     // it also refuses when its table library is absent.
-    if matches!(arguments.format, OutputFormat::Arrow | OutputFormat::Parquet) {
+    if matches!(
+        arguments.format,
+        OutputFormat::Arrow | OutputFormat::Parquet
+    ) {
         return Err(VolatilityError::Other(
             "This output format is not available in this build".to_string(),
         ));
     }
 
     // What the run was configured with, written where it was asked for.
-    let save_config = arguments
-        .save_config
-        .clone()
-        .or_else(|| arguments.write_config.then(|| std::path::PathBuf::from("config.json")));
+    let save_config = arguments.save_config.clone().or_else(|| {
+        arguments
+            .write_config
+            .then(|| std::path::PathBuf::from("config.json"))
+    });
     if let Some(path) = save_config {
         if path.exists() {
             return Err(VolatilityError::Other(format!(
@@ -467,6 +463,35 @@ pub fn run_cli(argv: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+/// Files supply the initial settings, explicit options override them, and
+/// --extend has the final say. Only then may defaults and required checks run.
+fn plugin_settings(
+    plugin: &dyn crate::framework::plugins::Plugin,
+    raw: &[(String, String)],
+    extensions: &[String],
+    config: &Configuration,
+) -> Result<Vec<(String, ConfigValue)>> {
+    for (name, value) in args::parse_plugin_options(plugin, raw)? {
+        config.set(name, value);
+    }
+    for extension in extensions {
+        let Some((path, value)) = extension.split_once('=') else {
+            return Err(VolatilityError::Other(
+                "Invalid extension (extensions must be of the format \"conf.path.value='value'\")"
+                    .to_string(),
+            ));
+        };
+        let document = serde_json::from_str(value).map_err(|error| {
+            VolatilityError::Other(format!("Could not read the setting '{extension}': {error}"))
+        })?;
+        let value = json_to_config(&document).ok_or_else(|| {
+            VolatilityError::Other(format!("Unsupported value for setting '{path}'"))
+        })?;
+        config.set(setting_name(path), value);
+    }
+    args::complete_plugin_config(plugin, config.entries())
+}
+
 /// Read a configuration file and apply the settings it holds.
 ///
 /// A file written by a previous run describes the whole configuration, most of
@@ -498,9 +523,10 @@ fn apply_configuration_file(
             log::debug!("Ignoring the setting '{key}', which this plugin does not take");
             continue;
         }
-        if let Some(value) = json_to_config(value) {
-            config.set(name, value);
-        }
+        let value = json_to_config(value).ok_or_else(|| {
+            VolatilityError::Other(format!("Unsupported value for configured option '{key}'"))
+        })?;
+        config.set(name, value);
     }
     Ok(())
 }
@@ -514,11 +540,17 @@ fn setting_name(path: &str) -> String {
 fn json_to_config(value: &serde_json::Value) -> Option<ConfigValue> {
     Some(match value {
         serde_json::Value::Bool(value) => ConfigValue::Bool(*value),
-        serde_json::Value::Number(number) => ConfigValue::Int(number.as_i64()?),
+        serde_json::Value::Number(number) => match number.as_i64() {
+            Some(value) => ConfigValue::Int(value),
+            None => ConfigValue::UInt(number.as_u64()?),
+        },
         serde_json::Value::String(text) => ConfigValue::Str(text.clone()),
-        serde_json::Value::Array(items) => {
-            ConfigValue::List(items.iter().filter_map(json_to_config).collect())
-        }
+        serde_json::Value::Array(items) => ConfigValue::List(
+            items
+                .iter()
+                .map(json_to_config)
+                .collect::<Option<Vec<_>>>()?,
+        ),
         _ => return None,
     })
 }
@@ -652,7 +684,10 @@ fn report_unsatisfied(
             // the module sits in and the symbols describing it. Neither
             // carries a description of its own.
             RequirementKind::Kernel => {
-                paths.push((format!("{base}.{}.layer_name", requirement.name), String::new()));
+                paths.push((
+                    format!("{base}.{}.layer_name", requirement.name),
+                    String::new(),
+                ));
                 paths.push((
                     format!("{base}.{}.symbol_table_name", requirement.name),
                     String::new(),
@@ -849,3 +884,4 @@ fn announce(arguments: &args::Arguments) {
         println!("{banner}");
     }
 }
+

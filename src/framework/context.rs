@@ -14,14 +14,16 @@ use std::sync::{Arc, RwLock};
 
 use crate::error::{Result, VolatilityError};
 use crate::framework::layers::LayerContainer;
-use crate::framework::objects::template::Template;
 use crate::framework::objects::Object;
+use crate::framework::objects::template::Template;
 use crate::framework::symbols::{SymbolSpace, SymbolTable};
 
 /// A configuration value, as supplied on the command line or by automagic.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfigValue {
     Int(i64),
+    /// Positive integers above i64::MAX, including canonical kernel addresses.
+    UInt(u64),
     Str(String),
     Bool(bool),
     Bytes(Vec<u8>),
@@ -29,9 +31,12 @@ pub enum ConfigValue {
 }
 
 impl ConfigValue {
+    /// Return the integer's 64-bit representation. Address consumers already
+    /// reinterpret this as u64; UInt retains its positive spelling when saved.
     pub fn as_int(&self) -> Option<i64> {
         match self {
             ConfigValue::Int(value) => Some(*value),
+            ConfigValue::UInt(value) => Some(*value as i64),
             ConfigValue::Str(text) => text.parse().ok(),
             ConfigValue::Bool(value) => Some(*value as i64),
             _ => None,
@@ -49,6 +54,7 @@ impl ConfigValue {
         match self {
             ConfigValue::Bool(value) => Some(*value),
             ConfigValue::Int(value) => Some(*value != 0),
+            ConfigValue::UInt(value) => Some(*value != 0),
             ConfigValue::Str(text) => match text.to_ascii_lowercase().as_str() {
                 "true" | "yes" | "1" => Some(true),
                 "false" | "no" | "0" => Some(false),
@@ -265,8 +271,9 @@ impl Context {
             return Ok(());
         }
         let finder = self.symbol_finder();
-        let table =
-            crate::framework::symbols::intermed::create_from_file(&finder, name, sub_path, filename)?;
+        let table = crate::framework::symbols::intermed::create_from_file(
+            &finder, name, sub_path, filename,
+        )?;
         self.add_symbol_table(table);
         Ok(())
     }

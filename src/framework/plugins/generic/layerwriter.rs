@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::error::{Result, VolatilityError};
 use crate::framework::context::{Configuration, Context};
+use crate::framework::layers::{DataLayer, LayerContainer};
 use crate::framework::plugins::{Plugin, Requirement, RequirementKind};
 use crate::framework::renderers::{Column, TreeGrid, Value};
 
@@ -71,18 +72,12 @@ impl Plugin for LayerWriter {
                 let Ok(layer) = context.layers.get(&name) else {
                     continue;
                 };
-                grid.push(
-                    0,
-                    vec![Value::string(name), Value::string(layer.kind())],
-                )?;
+                grid.push(0, vec![Value::string(name), Value::string(layer.kind())])?;
             }
             return Ok(grid);
         }
 
-        let block_size = config
-            .get_int("block_size")
-            .map(|value| value as usize)
-            .unwrap_or(DEFAULT_BLOCK_SIZE);
+        let block_size = configured_block_size(config.get_int("block_size"))?;
 
         // Choose the most recently added layer that isn't virtual. Check the
         // layer exists and validate the output file.
@@ -116,58 +111,87 @@ impl Plugin for LayerWriter {
 
         let mut grid = TreeGrid::new(self.columns());
         for name in requested {
-            let Ok(layer) = context.layers.get(&name) else {
-                grid.push(0, vec![Value::string(format!("Layer Name {name} does not exist"))])?;
-                continue;
-            };
+            let layer = context.layers.get(&name)?;
 
-            let output = crate::framework::plugins::free_extracted_name(&format!("{name}.raw"));
-            match write_layer(&context, layer.as_ref(), &output, block_size) {
-                Ok(()) => grid.push(
-                    0,
-                    vec![Value::string(format!("Layer has been written to {output}"))],
-                )?,
-                Err(error) => grid.push(
-                    0,
-                    vec![Value::string(format!(
-                        "Layer cannot be written to {output}: {error}"
-                    ))],
-                )?,
-            }
+            let output = write_layer(&context, layer.as_ref(), &format!("{name}.raw"), block_size)?;
+            grid.push(
+                0,
+                vec![Value::string(format!("Layer has been written to {output}"))],
+            )?;
         }
         Ok(grid)
     }
 }
 
-/// Produces a FileHandler from the named layer in the provided context or None
-/// on failure
-///
-/// # Args
-///
-/// * `context` - the context from which to read the memory layer
-/// * `layer_name` - the name of the layer to write out
-/// * `preferred_name` - a string with the preferred filename for the file
-/// * `block_size` - an optional size for the chunks that should be written
-///
-/// The layer is copied out block by block. The filename reported back may have
-/// changed if a file with the same name already existed.
+/// Copy a layer into an atomically reserved output file. Report its actual
+/// filename only after the entire layer has been written successfully.
 fn write_layer(
     context: &Arc<Context>,
-    layer: &dyn crate::framework::layers::DataLayer,
-    output: &str,
+    layer: &dyn DataLayer,
+    preferred_name: &str,
+    block_size: usize,
+) -> Result<String> {
+    let (output, mut file) = crate::framework::plugins::open_extracted(preferred_name)?;
+    copy_layer(&context.layers, layer, &mut file, block_size).map_err(|error| {
+        VolatilityError::Io(format!(
+            "Layer '{}' could not be written completely to {output}: {error}",
+            layer.name()
+        ))
+    })?;
+    Ok(output)
+}
+
+fn configured_block_size(value: Option<i64>) -> Result<usize> {
+    let value = value.unwrap_or(DEFAULT_BLOCK_SIZE as i64);
+    usize::try_from(value)
+        .ok()
+        .filter(|&size| size > 0 && size <= isize::MAX as usize)
+        .ok_or_else(|| {
+            VolatilityError::PluginRequirement(format!(
+                "block_size must be a positive addressable buffer size, got {value}"
+            ))
+        })
+}
+
+/// Copy into any writer so boundary and I/O failures can be checked without
+/// changing the process-wide extraction directory.
+fn copy_layer(
+    layers: &LayerContainer,
+    layer: &dyn DataLayer,
+    output: &mut impl Write,
     block_size: usize,
 ) -> Result<()> {
-    let mut file = crate::framework::plugins::create_output_file(output)
-        .map_err(|error| VolatilityError::Io(format!("{error}")))?;
-    let end = layer.maximum_address();
+    if block_size == 0 || block_size > isize::MAX as usize {
+        return Err(VolatilityError::PluginRequirement(
+            "block_size must be a positive addressable buffer size".to_string(),
+        ));
+    }
+    // maximum_address is inclusive. A layer ending at zero contains one
+    // address; a layer ending at u64::MAX cannot be represented as a file's
+    // u64 byte length and must fail rather than wrapping the copy boundary.
+    let end = layer.maximum_address().checked_add(1).ok_or_else(|| {
+        VolatilityError::layer(layer.name(), "The layer is too large to write to a file")
+    })?;
     let mut offset = 0u64;
     while offset < end {
-        let length = block_size.min((end + 1 - offset) as usize);
+        let length = (end - offset).min(block_size as u64) as usize;
         // Holes in the address space are written as zeros rather than ending
         // the copy.
-        let data = layer.read(&context.layers, offset, length, true)?;
-        file.write_all(&data)?;
+        let data = layer.read(layers, offset, length, true)?;
+        if data.len() != length {
+            return Err(VolatilityError::layer(
+                layer.name(),
+                format!(
+                    "Short read at {offset:#x}: expected {length} bytes, got {}",
+                    data.len()
+                ),
+            ));
+        }
+        output.write_all(&data)?;
         offset += length as u64;
     }
+    output.flush()?;
     Ok(())
 }
+
+

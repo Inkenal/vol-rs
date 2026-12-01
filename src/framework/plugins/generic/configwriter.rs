@@ -127,10 +127,7 @@ pub fn describe_layer(
         if let Some(banner) = context.config.get_string("automagic.kernel_banner") {
             entries.push((format!("{prefix}.kernel_banner"), json_string(&banner)));
         }
-        entries.push((
-            format!("{prefix}.class"),
-            json_string(&layer.class_path()),
-        ));
+        entries.push((format!("{prefix}.class"), json_string(&layer.class_path())));
         children.push((
             "memory_layer".to_string(),
             intel.base_layer_name().to_string(),
@@ -145,15 +142,9 @@ pub fn describe_layer(
                 &crate::framework::symbols::intermed::absolute(file.location()),
             )),
         ));
-        entries.push((
-            format!("{prefix}.class"),
-            json_string(&layer.class_path()),
-        ));
+        entries.push((format!("{prefix}.class"), json_string(&layer.class_path())));
     } else {
-        entries.push((
-            format!("{prefix}.class"),
-            json_string(&layer.class_path()),
-        ));
+        entries.push((format!("{prefix}.class"), json_string(&layer.class_path())));
         let dependencies = layer.dependencies();
         if let Some(base) = dependencies.first() {
             children.push(("base_layer".to_string(), base.clone()));
@@ -169,7 +160,13 @@ pub fn describe_layer(
     }
 
     for (name, layer_name) in children {
-        describe_layer(context, config, &layer_name, &format!("{prefix}.{name}"), entries);
+        describe_layer(
+            context,
+            config,
+            &layer_name,
+            &format!("{prefix}.{name}"),
+            entries,
+        );
     }
 
     // The list of swap layers is a level of its own, and is written after the
@@ -223,8 +220,7 @@ pub fn record_configuration(
                             &mut entries,
                         );
                     }
-                    if let Some(offset) =
-                        context.config.get_int("automagic.kernel_virtual_offset")
+                    if let Some(offset) = context.config.get_int("automagic.kernel_virtual_offset")
                     {
                         entries.push((format!("{key}.offset"), offset.to_string()));
                     }
@@ -247,10 +243,7 @@ pub fn record_configuration(
                             }
                             entries.push((
                                 format!("{key}.symbol_table_name.symbol_mask"),
-                                context
-                                    .layers
-                                    .address_mask(&module.layer_name)
-                                    .to_string(),
+                                context.layers.address_mask(&module.layer_name).to_string(),
                             ));
                         }
                     }
@@ -264,14 +257,10 @@ pub fn record_configuration(
                 }
                 RequirementKind::Bool => entries.push((
                     key,
-                    json_bool(
-                        config
-                            .get_bool(&requirement.name)
-                            .unwrap_or(matches!(
-                                requirement.default,
-                                Some(crate::framework::context::ConfigValue::Bool(true))
-                            )),
-                    ),
+                    json_bool(config.get_bool(&requirement.name).unwrap_or(matches!(
+                        requirement.default,
+                        Some(crate::framework::context::ConfigValue::Bool(true))
+                    ))),
                 )),
                 RequirementKind::List(_) => {
                     let values = config
@@ -289,6 +278,8 @@ pub fn record_configuration(
                                         json_string(text.as_str()),
                                     crate::framework::context::ConfigValue::Int(number) =>
                                         number.to_string(),
+                                    crate::framework::context::ConfigValue::UInt(number) =>
+                                        number.to_string(),
                                     crate::framework::context::ConfigValue::Bool(value) =>
                                         json_bool(*value),
                                     _ => "null".to_string(),
@@ -299,8 +290,14 @@ pub fn record_configuration(
                     ));
                 }
                 RequirementKind::Int => {
-                    if let Some(number) = config.get_int(&requirement.name) {
-                        entries.push((key, number.to_string()));
+                    if let Some(value) = config.get(&requirement.name) {
+                        let number = match value {
+                            ConfigValue::UInt(number) => Some(number.to_string()),
+                            other => other.as_int().map(|number| number.to_string()),
+                        };
+                        if let Some(number) = number {
+                            entries.push((key, number));
+                        }
                     }
                 }
                 _ => {

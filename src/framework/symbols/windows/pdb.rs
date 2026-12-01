@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Result, VolatilityError};
 
@@ -69,41 +69,54 @@ impl PublicSymbols {
 /// if none are found, attempts to download the pdb, convert it and try again
 /// before constructing the appropriate symbol table.
 pub fn fetch(name: &str, guid: &str, age: u32) -> Result<Vec<u8>> {
-    // Asked to stay offline, the fetch does not happen at all.
-    if crate::framework::cache::offline() {
-        return Err(VolatilityError::Other(
-            "Symbols are not available offline".to_string(),
-        ));
-    }
     // The name is always spelled as a database, whatever the binary is called.
     let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
     let file = format!("{stem}.pdb");
     let identifier = format!("{}{age}", guid.to_uppercase());
 
     let cached = cache_directory()?.join(&file).join(&identifier).join(&file);
-    if let Ok(data) = std::fs::read(&cached) {
+    fetch_cached_or_download(&cached, crate::framework::cache::offline(), || {
+        // The server may be somewhere else entirely.
+        let server =
+            crate::framework::cache::remote_url().unwrap_or_else(|| SYMBOL_SERVER.to_string());
+        let url = format!("{server}/{file}/{identifier}/{file}");
+        log::debug!("Fetching {url}");
+        let mut response = ureq::get(&url)
+            .call()
+            .map_err(|error| VolatilityError::Other(format!("Could not fetch {url}: {error}")))?;
+
+        let mut data = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .read_to_end(&mut data)
+            .map_err(|error| VolatilityError::Other(format!("Could not read {url}: {error}")))?;
+        Ok(data)
+    })
+}
+
+/// Offline mode forbids network access, but previously fetched databases are
+/// still usable. Keep the network operation lazy so it cannot run on either
+/// an offline cache miss or any cache hit.
+fn fetch_cached_or_download(
+    cached: &Path,
+    offline: bool,
+    download: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    if let Ok(data) = std::fs::read(cached) {
         return Ok(data);
     }
-
-    // The server may be somewhere else entirely.
-    let server = crate::framework::cache::remote_url()
-        .unwrap_or_else(|| SYMBOL_SERVER.to_string());
-    let url = format!("{server}/{file}/{identifier}/{file}");
-    log::debug!("Fetching {url}");
-    let mut response = ureq::get(&url)
-        .call()
-        .map_err(|error| VolatilityError::Other(format!("Could not fetch {url}: {error}")))?;
-
-    let mut data = Vec::new();
-    response
-        .body_mut()
-        .as_reader()
-        .read_to_end(&mut data)
-        .map_err(|error| VolatilityError::Other(format!("Could not read {url}: {error}")))?;
+    if offline {
+        return Err(VolatilityError::Offline(format!(
+            "PDB is not available in the local cache: {}",
+            cached.display()
+        )));
+    }
+    let data = download()?;
 
     if let Some(directory) = cached.parent() {
         let _ = std::fs::create_dir_all(directory);
-        let _ = std::fs::write(&cached, &data);
+        let _ = std::fs::write(cached, &data);
     }
     Ok(data)
 }

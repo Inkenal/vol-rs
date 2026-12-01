@@ -10,7 +10,12 @@ fn main() {
     println!("cargo:rerun-if-changed=symbols");
 
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set"));
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("symbols");
+    // Cargo can reuse the compiled build script across source checkouts that
+    // share a target directory. Read the current package root at execution
+    // time so that the binary never embeds a previous checkout's symbols.
+    let root =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"))
+            .join("symbols");
 
     let mut files = Vec::new();
     collect(&root, &root, &mut files);

@@ -61,6 +61,8 @@ impl Process {
 
     /// Number of open handles, read from the process's object table.
     ///
+    /// Windows 8 and newer no longer expose `HandleCount` in `_HANDLE_TABLE`.
+    /// That absence is expected and must not be replaced with a guessed count.
     /// Returns an error rather than zero when the table cannot be read, so the
     /// caller can render the cell as unreadable instead of as a real count.
     pub fn handle_count(&self) -> Result<u64> {

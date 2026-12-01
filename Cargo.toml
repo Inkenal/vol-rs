@@ -11,7 +11,21 @@ license-file = "LICENSE"
 name = "vol-rs"
 path = "src/main.rs"
 
+[[bin]]
+name = "vol-rs-gui"
+path = "src/bin/vol-rs-gui.rs"
+required-features = ["gui"]
+
+[features]
+default = []
+# The desktop interface is opt-in; normal CLI builds keep their dependency set.
+gui = ["dep:eframe", "dep:egui_extras", "dep:rfd", "dep:same-file"]
+
 [dependencies]
+eframe = { version = "0.33", optional = true, default-features = false, features = ["default_fonts", "glow", "x11"] }
+egui_extras = { version = "0.33", optional = true, default-features = false }
+rfd = { version = "0.15", optional = true }
+same-file = { version = "1.0.6", optional = true }
 aes = "0.9.2"
 aho-corasick = "1.1.5"
 byteorder = "1.5.0"

@@ -20,6 +20,10 @@ pub mod error;
 pub mod framework;
 pub mod cli;
 
+/// Optional native desktop interface. The command line build does not need it.
+#[cfg(feature = "gui")]
+pub mod gui;
+
 pub use error::{Result, VolatilityError};
 
 /// The framework interface version, which plugins declare compatibility with.
